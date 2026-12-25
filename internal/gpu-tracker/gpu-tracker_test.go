@@ -2,6 +2,8 @@ package gpuTracker
 
 import (
 	"fmt"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -224,6 +226,115 @@ func TestInterface(t *testing.T) {
 
 	err = gpuTracker.ReleaseGPUs("container_1")
 	Assert(t, err == nil, fmt.Sprintf("ReleaseGPUs() returned error %v", err))
+}
+
+// newStatefulTracker returns an enabled tracker for the two mock GPUs that keeps
+// its state in memory, and a function that reads the containers holding a GPU.
+func newStatefulTracker(t *testing.T, access accessibility) (*gpu_tracker_t, func(int) []string) {
+	t.Helper()
+
+	data := gpu_tracker_data_t{
+		Enabled: true,
+		GPUsStatus: map[int]gpu_status_t{
+			0: {UUID: "0xef2c1799a1f3e2ed", Accessibility: access, ContainerIds: []string{}},
+			1: {UUID: "0x1234567890abcdef", Accessibility: access, ContainerIds: []string{}},
+		},
+	}
+
+	tracker := &gpu_tracker_t{
+		gpuTrackerLockFile:      filepath.Join(t.TempDir(), "gpu-tracker.lock"),
+		isGPUTrackerInitialized: mockIsGPUTrackerInitialized,
+		initializeGPUTracker:    mockInitializeGPUTracker,
+		parseGPUsList:           mockParseGPUsList,
+		readGPUTrackerFile:      func() (gpu_tracker_data_t, error) { return data, nil },
+		writeGPUTrackerFile: func(d gpu_tracker_data_t) error {
+			data = d
+			return nil
+		},
+		validateGPUsInfo: mockValidateGPUsInfo,
+	}
+
+	return tracker, func(gpuId int) []string { return data.GPUsStatus[gpuId].ContainerIds }
+}
+
+func TestReserveGPUsRepeatedGPU(t *testing.T) {
+	accessModes := map[string]accessibility{
+		"shared":    sharedAccessInt,
+		"exclusive": exclusiveAccessInt,
+	}
+	requests := []struct {
+		name string
+		// gpus has one entry per ReserveGPUs call. The runtime makes one call for
+		// each AMD_VISIBLE_DEVICES or DOCKER_RESOURCE_* variable in the container.
+		gpus []string
+		want []int
+	}{
+		{"same index", []string{"0,0"}, []int{0}},
+		{"overlapping range", []string{"0-1,1"}, []int{0, 1}},
+		{"index and UUID", []string{"0,0xef2c1799a1f3e2ed"}, []int{0}},
+		{"two variables", []string{"0", "0xef2c1799a1f3e2ed"}, []int{0}},
+	}
+
+	for mode, access := range accessModes {
+		for _, req := range requests {
+			t.Run(mode+"/"+req.name, func(t *testing.T) {
+				tracker, holders := newStatefulTracker(t, access)
+
+				for _, gpus := range req.gpus {
+					got, err := tracker.ReserveGPUs(gpus, "container_1")
+					if err != nil {
+						t.Fatalf("ReserveGPUs(%q) returned error %v", gpus, err)
+					}
+					if !slices.Equal(got, req.want) {
+						t.Errorf("ReserveGPUs(%q) = %v, want %v", gpus, got, req.want)
+					}
+				}
+				for _, gpuId := range req.want {
+					if got := holders(gpuId); !slices.Equal(got, []string{"container_1"}) {
+						t.Errorf("GPU %d held by %v, want [container_1]", gpuId, got)
+					}
+				}
+
+				if err := tracker.ReleaseGPUs("container_1"); err != nil {
+					t.Fatalf("ReleaseGPUs() returned error %v", err)
+				}
+				for _, gpuId := range req.want {
+					if got := holders(gpuId); len(got) != 0 {
+						t.Errorf("GPU %d still held by %v after release", gpuId, got)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestReserveGPUsExclusiveHeldByOther(t *testing.T) {
+	tracker, holders := newStatefulTracker(t, exclusiveAccessInt)
+
+	if _, err := tracker.ReserveGPUs("0", "container_1"); err != nil {
+		t.Fatalf("ReserveGPUs() returned error %v", err)
+	}
+	if got, err := tracker.ReserveGPUs("0,0", "container_2"); err == nil {
+		t.Errorf("ReserveGPUs() = %v, want error for a GPU held by another container", got)
+	}
+	if got := holders(0); !slices.Equal(got, []string{"container_1"}) {
+		t.Errorf("GPU 0 held by %v, want [container_1]", got)
+	}
+}
+
+func TestReserveGPUsRepeatedGPUTrackerDisabled(t *testing.T) {
+	tracker, _ := newStatefulTracker(t, sharedAccessInt)
+	if err := tracker.Disable(); err != nil {
+		t.Fatalf("Disable() returned error %v", err)
+	}
+
+	got, err := tracker.ReserveGPUs("0,0", "container_1")
+	if err != nil {
+		t.Fatalf("ReserveGPUs() returned error %v", err)
+	}
+	if want := []int{0}; !slices.Equal(got, want) {
+		t.Errorf("ReserveGPUs() = %v, want %v", got, want)
+	}
 }
 
 func Assert(t *testing.T, b bool, errString string) {

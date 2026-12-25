@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -761,6 +762,10 @@ func (gpuTracker *gpu_tracker_t) ReserveGPUs(gpus string, containerId string) ([
 		slog.Warn("Ignoring GPUs as they are invalid", "gpus", invalidGPUs)
 	}
 
+	// A request can name the same GPU more than once, for example "0-1,1" or by
+	// index and UUID. parseGPUsList returns sorted ids, so repeats are adjacent.
+	validGPUs = slices.Compact(validGPUs)
+
 	if !gpusTrackerData.Enabled {
 		slog.Debug("GPU Tracker is disabled")
 		return validGPUs, nil
@@ -777,6 +782,12 @@ func (gpuTracker *gpu_tracker_t) ReserveGPUs(gpus string, containerId string) ([
 	var allocatedGPUs []int
 	var unavailableGPUs []int
 	for _, gpuId := range validGPUs {
+		// Already reserved through another variable of the same container
+		if slices.Contains(gpusTrackerData.GPUsStatus[gpuId].ContainerIds, containerId) {
+			allocatedGPUs = append(allocatedGPUs, gpuId)
+			continue
+		}
+
 		if gpusTrackerData.GPUsStatus[gpuId].Accessibility == sharedAccessInt ||
 			(gpusTrackerData.GPUsStatus[gpuId].Accessibility == exclusiveAccessInt &&
 				len(gpusTrackerData.GPUsStatus[gpuId].ContainerIds) == 0) {
